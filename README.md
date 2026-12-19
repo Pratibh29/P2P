@@ -13,8 +13,9 @@ order drafting, human approval, mock ERP reservation, and per-request audit trai
 
 The workflow is deterministic: the backend executes explicit state transitions and
 the React app is a control panel for trying the workflow. No live LLM is connected;
-the included LLM module is a fake/advisory stub. The ERP is also a local mock, not
-an external purchasing system.
+the LLM port, deterministic fake, optional Anthropic adapter, and numeric guard are
+advisory-only and are not called by policy or approval logic. The ERP is a local
+mock, not an external purchasing system.
 
 ## Run locally (Windows PowerShell)
 
@@ -62,7 +63,9 @@ python -m pip install -e ".[dev]"
 4. Inspect the request trace and audit-chain verification result.
 5. Try an unknown SKU to see an intake rejection. Try other quantities/SKUs to see
    different pricing and approval outcomes.
-6. Use **Run sweep** to expire pending approvals whose deadline has passed.
+6. Change a quote while a request awaits approval to exercise repricing and
+   approval binding to the new draft.
+7. Use **Run sweep** to expire pending approvals and retry due ERP commits.
 
 The current UI uses seeded demo identities and does not provide production
 authentication. The approval request includes a demo approver ID for exercising
@@ -74,13 +77,15 @@ the workflow; do not treat it as a secure identity system.
 |---|---|---|
 | `GET` | `/health` | API health check |
 | `POST` | `/requests` | Submit a purchase request; requires `Idempotency-Key` |
+| `GET` | `/requests` | List recent requests in the caller's role scope |
 | `GET` | `/requests/{request_id}` | Get request and workflow status |
 | `GET` | `/requests/{request_id}/audit` | Read audit events |
 | `GET` | `/requests/{request_id}/audit/verify` | Verify the request hash chain |
 | `GET` | `/approvals` | List approval records |
 | `POST` | `/approvals/{approval_id}/decision` | Approve or reject an approval |
 | `POST` | `/requests/{request_id}/cancel` | Cancel a request |
-| `POST` | `/admin/sweep` | Expire overdue pending approvals |
+| `POST` | `/admin/sweep` | Expire overdue approvals and retry ERP commits |
+| `POST` | `/admin/suppliers/{supplier_id}/remediation` | Recheck blocked supplier requests |
 
 Use `/docs` for interactive request/response schemas.
 
@@ -94,10 +99,11 @@ src/p2p/                 FastAPI backend and workflow
   erp/                   Mock ERP PO creation and budget reservation
   policy/                YAML-backed policy parsing and decision functions
   workflow/               Request processing and approval handling
-  llm/                   Advisory interface stubs (no live provider)
+  llm/                   LLM port, fake, optional adapter, and numeric guard
 policies/                 Procurement policy-as-data
 frontend/                 React + Vite demo console
 tests/                    Backend tests
+evals/                    YAML-backed workflow scenarios
 docs/                     Detailed explanation and implementation boundaries
 ```
 
@@ -106,7 +112,7 @@ docs/                     Detailed explanation and implementation boundaries
 ```powershell
 $env:PYTHONPATH = "src"
 python -m pytest -q
-python -m ruff check src tests
+python -m ruff check src tests migrations
 cd frontend
 npm run build
 ```

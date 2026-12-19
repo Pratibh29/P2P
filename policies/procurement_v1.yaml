@@ -1,17 +1,41 @@
 version: "procurement-v1"
 base_currency: "USD"
-hard_cap_minor: 500000
+auto_approval_limit_minor: 50000
+hard_cap_minor: 30000000
 tier_thresholds:
   - max_minor: 500000
     tier: 1
   - max_minor: 10000000
     tier: 2
-  - max_minor: 25000000
+  - max_minor: 30000000
     tier: 3
 split_window_hours: 24
+duplicate_window_hours: 24
 supplier_remediation_days: 3
 approval_expiry_days: 3
+quote_ttl_hours: 24
 sanctions_screen_max_age_days: 30
+required_documents:
+  default:
+    - "TAX_ID"
+    - "W9"
+  jurisdictions:
+    US:
+      - "TAX_ID"
+      - "W9"
+    CA:
+      - "TAX_ID"
+      - "W8"
+  document_validity_required: true
+non_preferred_supplier_tier_increment: 1
+allow_non_preferred_fallback: true
+approver_tiers:
+  - tier: 1
+    max_minor: 500000
+  - tier: 2
+    max_minor: 10000000
+  - tier: 3
+    max_minor: 30000000
 restricted_categories:
   - "LEGAL"
   - "SECURITY"

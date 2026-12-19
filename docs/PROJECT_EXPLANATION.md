@@ -65,6 +65,13 @@ rejected from the console. The final mock ERP operation records an order and
 reserves budget. A per-request audit log records transitions and human decisions;
 the audit verification endpoint recalculates the hash chain.
 
+Before commit, the backend revalidates the selected supplier, documentation,
+sanctions screening, quote expiry, contract price, FX rate, budget, and current
+policy tier. If the quote has expired or changed, it creates a new draft and
+requires approval for that exact draft. A price decrease can carry forward an
+unexpired approval only when the supplier is unchanged and the approved total
+still covers the new amount; an increase requires fresh approval.
+
 ### Request intake
 
 `POST /requests` accepts requester, cost center, SKU, quantity, urgency, optional
@@ -94,15 +101,18 @@ an arbitrary ID from a client.
 ### Mock ERP
 
 The mock ERP code checks the draft line totals and authorization, conditionally
-reserves budget, and records the purchase order and ledger reservation. This
-simulates an integration boundary; it does not contact a real ERP.
+reserves budget, and records the purchase order and ledger reservation in its
+own database transaction. A stable idempotency key lets the workflow recover
+when the ERP commit succeeded but the response was lost. This simulates an
+integration boundary; it does not contact a real ERP.
 
 ### LLM boundary
 
 There is no live LLM configured or called by the current application. The
-`src/p2p/llm/` package contains a fake interface and a basic numeric guard, but
-the purchase workflow does not depend on generated text. Policy decisions,
-approval checks, and state transitions remain deterministic.
+`LLMPort` protocol, deterministic fake, optional Anthropic adapter, and numeric
+guard are isolated in `src/p2p/llm/`. Extracted requests are validated against
+the normal request schema; generated summaries remain advisory and cannot affect
+policy decisions, approval checks, or state transitions.
 
 ## Using the React console
 
@@ -146,13 +156,15 @@ complete administrator experience.
 |---|---|
 | `GET /health` | Check whether the backend is available |
 | `POST /requests` | Submit a purchase request |
+| `GET /requests` | List recent requests within the caller's role scope |
 | `GET /requests/{request_id}` | Read request and state |
 | `GET /requests/{request_id}/audit` | Read audit events |
 | `GET /requests/{request_id}/audit/verify` | Verify audit hashes |
 | `GET /approvals` | List approvals |
 | `POST /approvals/{approval_id}/decision` | Record an approval decision |
 | `POST /requests/{request_id}/cancel` | Cancel a request |
-| `POST /admin/sweep` | Expire pending approvals past their deadlines |
+| `POST /admin/sweep` | Expire approvals/remediations and retry due ERP commits |
+| `POST /admin/suppliers/{supplier_id}/remediation` | Recheck blocked supplier requests |
 
 Full schemas and interactive API calls are available at
 `http://127.0.0.1:8000/docs`.
@@ -173,6 +185,7 @@ src/p2p/erp/                   Mock ERP and budget reservation
 src/p2p/llm/                   Non-live LLM stubs
 frontend/                       React + Vite interface
 tests/                          Backend unit and API tests
+evals/scenarios.yaml            Baseline workflow scenarios used by pytest
 ```
 
 ## Test and build
@@ -182,7 +195,8 @@ From the root directory:
 ```powershell
 $env:PYTHONPATH = "src"
 python -m pytest -q
-python -m ruff check src tests
+python -m ruff check src tests migrations
+python -m pytest tests/test_eval_scenarios.py -q
 cd frontend
 npm run build
 ```
@@ -193,17 +207,19 @@ This repository implements a useful end-to-end **demo path**, but it does not
 implement every feature described in the original design plan. Specifically:
 
 - SQLite is the supported runtime configuration; PostgreSQL portability and
-  Alembic migration workflows have not been completed.
+  PostgreSQL concurrency behavior have not been validated. Alembic migrations
+  are provided for the local schema.
 - Demo users, suppliers, catalog, contracts, exchange rates, and budget are
   seeded locally.
 - Authentication and authorization identity are not integrated with an identity
   provider.
-- There is no live LLM adapter, free-text extraction flow, or LLM summarization.
+- The optional Anthropic adapter is not configured or called by the app; the
+  request workflow does not yet expose natural-language extraction or summaries.
 - The React app is focused on local testing, not production deployment.
-- Some advanced design-plan concerns such as durable worker leases, PostgreSQL
-  concurrency locks, complete split-PO aggregation, supplier remediation and
-  repricing paths, replay tooling, and a full adversarial evaluation suite are
-  not yet implemented.
+- `workflow/runner.py` still contains the workflow step implementations rather
+  than separate `StepResult` handlers. The YAML scenario tests cover only a
+  small baseline; the full adversarial race/tampering evaluation matrix and
+  PostgreSQL concurrency behavior remain incomplete.
 
 These boundaries matter: the app should be treated as a functional prototype for
 demonstrating the architecture and exercising the happy path, not as a system

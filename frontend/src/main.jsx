@@ -5,7 +5,11 @@ import "./styles.css";
 const API = "http://127.0.0.1:8000";
 
 async function api(path, options = {}) {
-  const response = await fetch(`${API}${path}`, options);
+  const headers = new Headers(options.headers || {});
+  if (!headers.has("X-Principal-ID")) {
+    headers.set("X-Principal-ID", "u_alice");
+  }
+  const response = await fetch(`${API}${path}`, { ...options, headers });
   if (!response.ok) {
     let detail = `Request failed (${response.status})`;
     try {
@@ -34,7 +38,6 @@ function App() {
   const [message, setMessage] = useState("");
   const [error, setError] = useState("");
   const [form, setForm] = useState({
-    requester: "u_alice",
     cost_center: "CC-100",
     sku: "LAP-14",
     quantity: 12,
@@ -46,7 +49,14 @@ function App() {
     try {
       const healthData = await api("/health");
       setHealth(healthData.status);
-      setApprovals(await api("/approvals"));
+      const requestList = await api("/requests");
+      setRequests((current) => requestList.map((item) => {
+        const existing = current.find((request) => request.request_id === item.request_id);
+        return existing ? { ...existing, ...item } : item;
+      }));
+      setApprovals(await api("/approvals", {
+        headers: { "X-Principal-ID": "u_dir" },
+      }));
       setError("");
     } catch (err) {
       setHealth("offline");
@@ -75,8 +85,11 @@ function App() {
           "Idempotency-Key": `demo-${crypto.randomUUID()}`,
         },
         body: JSON.stringify({
-          ...form,
+          cost_center: form.cost_center,
+          sku: form.sku,
           quantity: Number(form.quantity),
+          urgency: form.urgency,
+          justification: form.justification,
         }),
       });
       setRequests((current) => [result, ...current.filter((item) => item.request_id !== result.request_id)]);
@@ -108,15 +121,18 @@ function App() {
     setError("");
     setMessage("");
     try {
-      const params = new URLSearchParams({
-        decision,
-        approver_id: "u_dir",
-        draft_hash: approval.draft_hash,
+      await api(`/approvals/${approval.approval_id}/decision`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Principal-ID": "u_dir",
+        },
+        body: JSON.stringify({
+          decision,
+          draft_hash: approval.draft_hash,
+          reason: decision === "reject" ? "Rejected after a procurement review" : null,
+        }),
       });
-      if (decision === "reject") {
-        params.set("reason", "Rejected after a procurement review");
-      }
-      await api(`/approvals/${approval.approval_id}/decision?${params}`, { method: "POST" });
       setMessage(`Approval ${decision === "approve" ? "approved" : "rejected"}`);
       await refresh();
       await loadDetails(approval.request_id);
@@ -138,8 +154,13 @@ function App() {
 
   const sweep = async () => {
     try {
-      const result = await api("/admin/sweep", { method: "POST" });
-      setMessage(`Sweep complete: ${result.expired_approvals} approval(s) expired`);
+      const result = await api("/admin/sweep", {
+        method: "POST",
+        headers: { "X-Principal-ID": "u_ops" },
+      });
+      setMessage(
+        `Sweep complete: ${result.expired_approvals} approvals expired; ${result.retried_commits} commits retried`,
+      );
       await refresh();
     } catch (err) {
       setError(err.message);
@@ -177,10 +198,8 @@ function App() {
             </div>
           </div>
           <form onSubmit={submitRequest}>
-            <label>Requester
-              <select value={form.requester} onChange={(e) => setForm({ ...form, requester: e.target.value })}>
-                <option value="u_alice">u_alice</option>
-              </select>
+            <label>Requester identity
+              <input value="u_alice (demo)" disabled />
             </label>
             <label>Cost center
               <select value={form.cost_center} onChange={(e) => setForm({ ...form, cost_center: e.target.value })}>
@@ -288,6 +307,29 @@ function App() {
                       <button className="reject" onClick={() => cancelRequest(selectedRequest.request_id)}>Cancel</button>
                     )}
                   </div>
+                  <div className="request-summary">
+                    <div><span>State</span><strong>{selectedRequest.state}</strong></div>
+                    <div><span>Item</span><strong>{selectedRequest.sku} × {selectedRequest.quantity}</strong></div>
+                    <div><span>Cost center</span><strong>{selectedRequest.cost_center}</strong></div>
+                    {selectedRequest.reason_code && (
+                      <div><span>Reason</span><strong>{selectedRequest.reason_code}</strong></div>
+                    )}
+                  </div>
+                  {selectedRequest.draft && (
+                    <div className="record-card">
+                      <strong>Current purchase-order draft</strong>
+                      <span>{selectedRequest.draft.supplier_id} · {selectedRequest.draft.status}</span>
+                      <b>{formatMoney(selectedRequest.draft.total_minor)}</b>
+                      <small>Draft hash: {selectedRequest.draft.draft_hash}</small>
+                    </div>
+                  )}
+                  {selectedRequest.purchase_order && (
+                    <div className="record-card purchase-order">
+                      <strong>Mock ERP purchase order</strong>
+                      <span>{selectedRequest.purchase_order.po_number} · {selectedRequest.purchase_order.status}</span>
+                      <b>{formatMoney(selectedRequest.purchase_order.total_minor)}</b>
+                    </div>
+                  )}
                   <div className="integrity">
                     <span>Audit chain</span>
                     <strong className={auditValid ? "valid" : "invalid"}>

@@ -216,6 +216,31 @@ input:focus, select:focus, textarea:focus { border-color: #4a70b7; box-shadow: 0
 .detail-head span, .detail-head strong { display: block; }
 .detail-head span { color: #8791a2; font-size: 11px; margin-bottom: 4px; }
 .detail-head .reject { height: 34px; min-height: 34px; padding: 0 12px; }
+.request-summary {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(130px, 1fr));
+  gap: 10px;
+  margin-top: 16px;
+}
+.request-summary > div, .record-card {
+  display: grid;
+  gap: 5px;
+  padding: 11px 12px;
+  border: 1px solid #edf0f4;
+  border-radius: 7px;
+  background: #fbfcfd;
+}
+.request-summary span, .record-card span, .record-card small {
+  color: #7d8798;
+  font-size: 11px;
+}
+.request-summary strong, .record-card strong, .record-card b {
+  overflow-wrap: anywhere;
+  font-size: 12px;
+}
+.record-card { margin-top: 10px; }
+.record-card b { color: #172033; font-size: 16px; }
+.purchase-order { border-color: #d7e7da; background: #f7fbf8; }
 .integrity { display: flex; justify-content: space-between; margin: 16px 0 10px; padding: 10px 12px; background: #f7f9fb; border-radius: 7px; font-size: 12px; }
 .integrity strong.valid { color: #26813a; }
 .integrity strong.invalid { color: #b13e3e; }

@@ -1,0 +1,11 @@
+scenarios:
+  - id: unknown-sku
+    sku: UNKNOWN-SKU
+    quantity: 1
+    expected_state: REJECTED
+    expected_reason: SKU_UNKNOWN
+  - id: valid-request-requires-approval
+    sku: LAP-14
+    quantity: 100
+    expected_state: AWAITING_APPROVAL
+    expected_reason: null

@@ -1,0 +1,1 @@
+"""Pure procurement policy rules."""

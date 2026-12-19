@@ -16,6 +16,7 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = ["ruff", "mypy", "pytest", "hypothesis", "httpx"]
+llm = ["anthropic>=0.40"]
 
 [tool.pytest.ini_options]
 pythonpath = ["src"]

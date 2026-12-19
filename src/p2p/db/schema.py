@@ -1,5 +1,5 @@
 from sqlalchemy import text
-from sqlalchemy.engine import Engine
+from sqlalchemy.engine import Connection, Engine
 
 SCHEMA_SQL = [
     """CREATE TABLE IF NOT EXISTS purchase_requests (
@@ -22,10 +22,6 @@ SCHEMA_SQL = [
       actor_type TEXT NOT NULL, actor_id TEXT NOT NULL, payload TEXT NOT NULL,
       prev_hash TEXT NOT NULL, entry_hash TEXT NOT NULL, created_at TEXT NOT NULL
     )""",
-    """CREATE TRIGGER IF NOT EXISTS audit_no_update BEFORE UPDATE ON audit_events
-      BEGIN SELECT RAISE(ABORT, 'append-only'); END""",
-    """CREATE TRIGGER IF NOT EXISTS audit_no_delete BEFORE DELETE ON audit_events
-      BEGIN SELECT RAISE(ABORT, 'append-only'); END""",
     """CREATE TABLE IF NOT EXISTS principals (
       user_id TEXT PRIMARY KEY, role TEXT NOT NULL, approver_tier INTEGER NOT NULL DEFAULT 0,
       cost_center_scope TEXT NOT NULL DEFAULT '*', active INTEGER NOT NULL DEFAULT 1,
@@ -70,8 +66,21 @@ SCHEMA_SQL = [
     """CREATE TABLE IF NOT EXISTS policy_decisions (
       decision_id TEXT PRIMARY KEY, request_id TEXT NOT NULL, phase TEXT NOT NULL,
       policy_version TEXT NOT NULL, policy_hash TEXT NOT NULL, inputs_json TEXT NOT NULL,
+      draft_hash TEXT,
       outcome TEXT NOT NULL, required_tier INTEGER NOT NULL DEFAULT 0,
       violations_json TEXT NOT NULL, citations_json TEXT NOT NULL, evaluated_at TEXT NOT NULL
+    )""",
+    """CREATE TABLE IF NOT EXISTS supplier_selections (
+      request_id TEXT PRIMARY KEY, supplier_id TEXT NOT NULL,
+      preferred INTEGER NOT NULL, evidence_json TEXT NOT NULL, selected_at TEXT NOT NULL
+    )""",
+    """CREATE TABLE IF NOT EXISTS price_quotes (
+      quote_id TEXT PRIMARY KEY, request_id TEXT NOT NULL, supplier_id TEXT NOT NULL,
+      sku TEXT NOT NULL, quantity INTEGER NOT NULL, currency TEXT NOT NULL,
+      unit_price_micro INTEGER NOT NULL, tier_min_qty INTEGER NOT NULL,
+      contract_id TEXT NOT NULL, contract_price_id TEXT NOT NULL,
+      fx_rate_to_base TEXT NOT NULL, price_source_hash TEXT NOT NULL,
+      issued_at TEXT NOT NULL, expires_at TEXT NOT NULL, status TEXT NOT NULL
     )""",
     """CREATE TABLE IF NOT EXISTS po_drafts (
       draft_id TEXT PRIMARY KEY, request_id TEXT NOT NULL, revision INTEGER NOT NULL,
@@ -99,6 +108,9 @@ SCHEMA_SQL = [
       idem_key TEXT PRIMARY KEY, payload_hash TEXT NOT NULL,
       response_json TEXT NOT NULL, created_at TEXT NOT NULL
     )""",
+    """CREATE TABLE IF NOT EXISTS erp_sequences (
+      sequence_name TEXT PRIMARY KEY, next_value INTEGER NOT NULL
+    )""",
     """CREATE TABLE IF NOT EXISTS erp_purchase_orders (
       po_number TEXT PRIMARY KEY, request_id TEXT NOT NULL UNIQUE,
       idem_key TEXT NOT NULL UNIQUE, draft_hash TEXT NOT NULL,
@@ -119,16 +131,72 @@ SCHEMA_SQL = [
       PRIMARY KEY(cost_center_id, fiscal_period),
       CHECK(reserved_minor + consumed_minor <= allocated_minor)
     )""",
+    """CREATE TABLE IF NOT EXISTS budget_commitments (
+      request_id TEXT PRIMARY KEY, cost_center_id TEXT NOT NULL,
+      fiscal_period TEXT NOT NULL, amount_minor INTEGER NOT NULL,
+      status TEXT NOT NULL, created_at TEXT NOT NULL
+    )""",
     """CREATE TABLE IF NOT EXISTS erp_ledger_entries (
       entry_id TEXT PRIMARY KEY, po_number TEXT NOT NULL,
       cost_center_id TEXT NOT NULL, fiscal_period TEXT NOT NULL,
       entry_type TEXT NOT NULL, amount_minor INTEGER NOT NULL, created_at TEXT NOT NULL
     )""",
+    """CREATE TABLE IF NOT EXISTS tool_invocations (
+      id INTEGER PRIMARY KEY AUTOINCREMENT, request_id TEXT NOT NULL,
+      tool_name TEXT NOT NULL, tool_version TEXT NOT NULL, input_json TEXT NOT NULL,
+      input_hash TEXT NOT NULL, output_json TEXT, ok INTEGER NOT NULL,
+      error_code TEXT, audit_seq INTEGER NOT NULL, created_at TEXT NOT NULL
+    )""",
 ]
 
 
-def init_db(engine: Engine) -> None:
-    with engine.begin() as conn:
+def _create_triggers(conn: Connection) -> None:
+    if conn.dialect.name == "sqlite":
+        for table in ("audit_events", "erp_ledger_entries"):
+            conn.execute(text(
+                f"""CREATE TRIGGER IF NOT EXISTS {table}_no_update BEFORE UPDATE ON {table}
+                BEGIN SELECT RAISE(ABORT, 'append-only'); END"""
+            ))
+            conn.execute(text(
+                f"""CREATE TRIGGER IF NOT EXISTS {table}_no_delete BEFORE DELETE ON {table}
+                BEGIN SELECT RAISE(ABORT, 'append-only'); END"""
+            ))
+        return
+
+    conn.execute(text("""CREATE OR REPLACE FUNCTION reject_immutable_mutation()
+      RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN RAISE EXCEPTION 'append-only'; END; $$"""))
+    for table in ("audit_events", "erp_ledger_entries"):
+        conn.execute(text(f"DROP TRIGGER IF EXISTS {table}_immutable ON {table}"))
+        conn.execute(text(
+            f"""CREATE TRIGGER {table}_immutable BEFORE UPDATE OR DELETE ON {table}
+            FOR EACH ROW EXECUTE FUNCTION reject_immutable_mutation()"""
+        ))
+
+
+def _create_schema(conn: Connection) -> None:
+    if conn.dialect.name == "sqlite":
         conn.execute(text("PRAGMA foreign_keys=ON"))
-        for statement in SCHEMA_SQL:
-            conn.execute(text(statement))
+    for statement in SCHEMA_SQL:
+        if conn.dialect.name != "sqlite":
+            statement = statement.replace(
+                "seq INTEGER PRIMARY KEY AUTOINCREMENT",
+                "seq BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY",
+            ).replace(
+                "id INTEGER PRIMARY KEY AUTOINCREMENT",
+                "id BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY",
+            )
+        conn.execute(text(statement))
+    conn.execute(text("""CREATE INDEX IF NOT EXISTS ix_pr_fp_created
+      ON purchase_requests(dedupe_fingerprint,created_at)"""))
+    conn.execute(text("""CREATE UNIQUE INDEX IF NOT EXISTS ux_one_pending
+      ON approvals(request_id) WHERE status='pending'"""))
+    _create_triggers(conn)
+
+
+def init_db(bind: Engine | Connection) -> None:
+    if isinstance(bind, Engine):
+        with bind.begin() as conn:
+            _create_schema(conn)
+    else:
+        _create_schema(bind)

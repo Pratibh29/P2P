@@ -6,7 +6,19 @@ from sqlalchemy.orm import Session
 
 
 def canonical_json(payload: dict) -> str:
-    return json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    def reject_float(value: object) -> None:
+        if isinstance(value, float):
+            raise TypeError("audit payloads cannot contain floating-point values")
+        if isinstance(value, dict):
+            for nested in value.values():
+                reject_float(nested)
+        elif isinstance(value, (list, tuple)):
+            for nested in value:
+                reject_float(nested)
+
+    reject_float(payload)
+    return json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False,
+                      allow_nan=False)
 
 
 def append_audit(
@@ -48,7 +60,7 @@ def append_audit(
     return entry_hash
 
 
-def verify_audit(session: Session, request_id: str) -> bool:
+def verify_hash_chain(session: Session, request_id: str) -> bool:
     rows = session.execute(
         text("""SELECT seq,request_id,event_type,from_state,to_state,actor_type,actor_id,payload,prev_hash,entry_hash
           FROM audit_events WHERE request_id=:r ORDER BY seq"""),

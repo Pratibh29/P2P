@@ -1,5 +1,8 @@
 from collections.abc import Iterator
+from pathlib import Path
 
+from alembic import command
+from alembic.config import Config
 from sqlalchemy import create_engine, text
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session
@@ -19,6 +22,12 @@ def make_engine() -> Engine:
 
 
 engine = make_engine()
+
+
+def migrate_to_head() -> None:
+    project_root = Path(__file__).resolve().parents[3]
+    alembic_config = Config(str(project_root / "alembic.ini"))
+    command.upgrade(alembic_config, "head")
 
 
 def get_session() -> Iterator[Session]:
