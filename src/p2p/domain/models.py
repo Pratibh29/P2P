@@ -30,6 +30,10 @@ class PurchaseRequestSubmission(Strict):
     acknowledges_duplicate_of: str | None = None
 
 
+class RequestTextSubmission(Strict):
+    text: str = Field(min_length=10, max_length=4_000)
+
+
 class ApprovalDecisionSubmission(Strict):
     decision: Literal["approve", "reject"]
     reason: str | None = None

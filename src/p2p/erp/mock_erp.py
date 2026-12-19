@@ -1,10 +1,13 @@
 import hashlib
 import json
 from datetime import datetime
+from typing import Any, cast
 
 from sqlalchemy import bindparam, text
+from sqlalchemy.engine import CursorResult
 from sqlalchemy.orm import Session
 
+from p2p.audit.log import append_audit
 from p2p.config import get_settings
 from p2p.domain.draft import compute_draft_hash
 from p2p.domain.money import convert_minor, half_up_line_total
@@ -24,7 +27,7 @@ def canonical(obj: object) -> str:
 def create_po(session: Session, request_id: str, draft_id: str,
               cost_center_id: str, fiscal_period: str, authorization_kind: str,
               authorization_ref: str, clock_now: datetime,
-              simulate_timeout_after_commit: bool = False) -> dict:
+              simulate_timeout_after_commit: bool = False) -> dict[str, object]:
     bind = session.get_bind()
     with Session(bind) as erp_session, erp_session.begin():
         result = _create_po(
@@ -38,7 +41,7 @@ def create_po(session: Session, request_id: str, draft_id: str,
 
 def _create_po(session: Session, request_id: str, draft_id: str,
                cost_center_id: str, fiscal_period: str, authorization_kind: str,
-               authorization_ref: str, clock_now: datetime) -> dict:
+               authorization_ref: str, clock_now: datetime) -> dict[str, object]:
     draft = session.execute(
         text("""SELECT draft_id,request_id,supplier_id,currency,subtotal_minor,tax_minor,total_minor,
           base_total_minor,draft_hash,status FROM po_drafts WHERE draft_id=:d"""),
@@ -63,7 +66,7 @@ def _create_po(session: Session, request_id: str, draft_id: str,
         raise ValueError("DRAFT_HASH_MISMATCH")
     if int(draft["subtotal_minor"]) + int(draft["tax_minor"]) != int(draft["total_minor"]):
         raise ValueError("DRAFT_HASH_MISMATCH")
-    if compute_draft_hash(draft, lines) != draft["draft_hash"]:
+    if compute_draft_hash(dict(draft), [dict(line) for line in lines]) != draft["draft_hash"]:
         raise ValueError("DRAFT_HASH_MISMATCH")
 
     payload = {
@@ -83,8 +86,19 @@ def _create_po(session: Session, request_id: str, draft_id: str,
     if existing:
         if existing["payload_hash"] != payload_hash:
             raise ValueError("IDEMPOTENCY_CONFLICT")
-        response = json.loads(existing["response_json"])
+        response: dict[str, object] = json.loads(existing["response_json"])
         response["replayed"] = True
+        append_audit(
+            session,
+            request_id,
+            "ERP_REPLAY",
+            None,
+            None,
+            "system",
+            "mock-erp",
+            {"po_number": response["po_number"], "draft_hash": draft["draft_hash"]},
+            clock_now.isoformat(),
+        )
         return response
 
     quote_ids = {line["quote_id"] for line in lines}
@@ -199,12 +213,12 @@ def _create_po(session: Session, request_id: str, draft_id: str,
         raise ValueError("AUTHORIZATION_INVALID")
 
     amount = int(draft["base_total_minor"])
-    budget = session.execute(
+    budget = cast(CursorResult[Any], session.execute(
         text("""UPDATE erp_budgets SET reserved_minor=reserved_minor+:amount
           WHERE cost_center_id=:cc AND fiscal_period=:fp
           AND allocated_minor-reserved_minor-consumed_minor>=:amount"""),
         {"amount": amount, "cc": cost_center_id, "fp": fiscal_period},
-    )
+    ))
     if budget.rowcount != 1:
         raise ValueError("BUDGET_INSUFFICIENT")
 
@@ -258,5 +272,28 @@ def _create_po(session: Session, request_id: str, draft_id: str,
           VALUES (:key,:hash,:response,:created)"""),
         {"key": idem_key, "hash": payload_hash, "response": canonical(response),
          "created": clock_now.isoformat()},
+    )
+    append_audit(
+        session,
+        request_id,
+        "ERP_COMMIT",
+        None,
+        None,
+        "system",
+        "mock-erp",
+        {
+            "po_number": po_number,
+            "draft_hash": draft["draft_hash"],
+            "supplier_id": draft["supplier_id"],
+            "supplier_checks": {
+                "active": True,
+                "documents_valid": True,
+                "sanctions_clear_and_fresh": True,
+                "hold_flag_clear": True,
+            },
+            "total_minor": int(draft["total_minor"]),
+            "base_total_minor": amount,
+        },
+        clock_now.isoformat(),
     )
     return response

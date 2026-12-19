@@ -1,8 +1,7 @@
 from fastapi import APIRouter, HTTPException
 from sqlalchemy import text
 
-from p2p.api.deps import PrincipalDep, SessionDep
-from p2p.domain.clock import Clock
+from p2p.api.deps import ClockDep, PrincipalDep, SessionDep
 from p2p.domain.models import ApprovalDecisionSubmission
 from p2p.workflow.runner import decide_approval
 
@@ -10,7 +9,9 @@ router = APIRouter(tags=["approvals"])
 
 
 @router.get("/approvals")
-def list_approvals(principal: PrincipalDep, session: SessionDep) -> list[dict]:
+def list_approvals(
+    principal: PrincipalDep, session: SessionDep
+) -> list[dict[str, object]]:
     if principal.role not in {"approver", "ops"}:
         raise HTTPException(403, "approver role is required")
     rows = session.execute(
@@ -27,7 +28,8 @@ def approval_decision(
     body: ApprovalDecisionSubmission,
     principal: PrincipalDep,
     session: SessionDep,
-) -> dict:
+    clock: ClockDep,
+) -> dict[str, str]:
     if principal.role not in {"approver", "ops"}:
         raise HTTPException(403, "approver role is required")
     try:
@@ -38,7 +40,7 @@ def approval_decision(
             body.decision,
             body.reason,
             body.draft_hash,
-            Clock(),
+            clock,
         )
     except LookupError as exc:
         raise HTTPException(404, str(exc)) from exc

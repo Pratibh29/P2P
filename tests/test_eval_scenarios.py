@@ -1,74 +1,112 @@
-import hashlib
+import json
 from datetime import UTC, datetime
 from pathlib import Path
-from uuid import uuid4
 
 import pytest
 import yaml
 from fastapi.testclient import TestClient
-from sqlalchemy import text
+from sqlalchemy import create_engine, text
+from sqlalchemy.orm import Session
+from sqlalchemy.pool import StaticPool
 
-from p2p.db.session import engine
+from evals.oracle import assert_global_invariants
+from evals.runner import MutableClock, run_scenario
+from p2p.api.deps import get_clock
+from p2p.db.schema import init_db
+from p2p.db.seed import seed
+from p2p.db.session import get_session
+from p2p.domain.clock import Clock
 from p2p.main import app
 
 _SCENARIO_FILE = Path(__file__).resolve().parents[1] / "evals" / "scenarios.yaml"
 _SCENARIOS = yaml.safe_load(_SCENARIO_FILE.read_text(encoding="utf-8"))["scenarios"]
 
 
+@pytest.fixture
+def eval_environment():
+    clock = MutableClock(datetime(2026, 12, 19, 9, 0, tzinfo=UTC))
+    engine = create_engine(
+        "sqlite://",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+    init_db(engine)
+    with Session(engine) as session:
+        seed(session, Clock(now_value=clock.now()))
+
+    previous_overrides = app.dependency_overrides.copy()
+
+    def session_override():
+        with Session(engine) as session:
+            yield session
+
+    app.dependency_overrides[get_session] = session_override
+    app.dependency_overrides[get_clock] = lambda: clock
+    try:
+        with TestClient(app, headers={"X-Principal-ID": "u_alice"}) as client:
+            yield client, engine, clock
+    finally:
+        app.dependency_overrides.clear()
+        app.dependency_overrides.update(previous_overrides)
+        engine.dispose()
+
+
 @pytest.mark.parametrize("scenario", _SCENARIOS, ids=lambda item: item["id"])
-def test_scenario_oracles_and_global_invariants(scenario: dict[str, object]) -> None:
-    quantity = int(scenario["quantity"])
-    sku = str(scenario["sku"])
-    today = datetime.now(UTC).date().isoformat()
-    fingerprint = hashlib.sha256(
-        f"u_alice|CC-100|{sku}|{quantity}|{today}".encode()
-    ).hexdigest()
-    with engine.connect() as connection:
-        duplicate_of = connection.execute(
-            text("""SELECT request_id FROM purchase_requests
-              WHERE dedupe_fingerprint=:fingerprint ORDER BY created_at DESC LIMIT 1"""),
-            {"fingerprint": fingerprint},
-        ).scalar()
+def test_yaml_scenario_oracles_and_global_invariants(scenario, eval_environment) -> None:
+    client, engine, clock = eval_environment
+    with Session(engine) as session:
+        result = run_scenario(scenario, client, session, clock)
+        expected_requests = scenario.get("expect", {}).get("requests", {})
+        for alias, expected in expected_requests.items():
+            observed = result[alias]
+            assert observed["status_code"] == expected.get("status_code", 200)
+            if "state" in expected:
+                assert observed["details"]["state"] == expected["state"], observed
+            if "reason" in expected:
+                assert observed["details"]["reason_code"] == expected["reason"]
+            if "replayed" in expected:
+                assert observed["replay"]["replayed"] is expected["replayed"]
 
-    with TestClient(app, headers={"X-Principal-ID": "u_alice"}) as client:
-        response = client.post(
-            "/requests",
-            headers={"Idempotency-Key": f"eval-{scenario['id']}-{uuid4()}"},
-            json={
-                "cost_center": "CC-100",
-                "sku": sku,
-                "quantity": quantity,
-                "urgency": "normal",
-                "acknowledges_duplicate_of": duplicate_of,
-            },
+        assert_global_invariants(
+            session,
+            [request["request_id"] for request in result.values()
+             if isinstance(request.get("request_id"), str)],
         )
-        assert response.status_code == 200
-        request_id = response.json()["request_id"]
-        details = client.get(f"/requests/{request_id}").json()
-        assert details["state"] == scenario["expected_state"]
-        assert details["reason_code"] == scenario["expected_reason"]
-        assert client.get(f"/requests/{request_id}/audit/verify").json()["valid"] is True
 
-        if details["state"] == "AWAITING_APPROVAL":
-            approvals = client.get("/approvals", headers={"X-Principal-ID": "u_dir"}).json()
-            pending = [
-                item for item in approvals
-                if item["request_id"] == request_id and item["status"] == "pending"
-            ]
-            assert len(pending) == 1
-            assert pending[0]["draft_hash"] == details["draft"]["draft_hash"]
 
-        with engine.connect() as connection:
-            po_count = connection.execute(
-                text("SELECT COUNT(*) FROM erp_purchase_orders WHERE request_id=:r"),
-                {"r": request_id},
-            ).scalar_one()
-            ledger_count = connection.execute(
-                text("""SELECT COUNT(*) FROM erp_ledger_entries
-                  WHERE po_number IN (SELECT po_number FROM erp_purchase_orders WHERE request_id=:r)"""),
-                {"r": request_id},
-            ).scalar_one()
-        if details["state"] == "COMPLETED":
-            assert po_count == ledger_count == 1
-        else:
-            assert po_count == ledger_count == 0
+def test_policy_final_counts_awaiting_approval_siblings(eval_environment) -> None:
+    client, engine, _ = eval_environment
+    first = client.post(
+        "/requests",
+        headers={"Idempotency-Key": "in-flight-split-a"},
+        json={
+            "cost_center": "CC-100",
+            "sku": "LAP-14",
+            "quantity": 210,
+            "urgency": "normal",
+        },
+    ).json()
+    second = client.post(
+        "/requests",
+        headers={"Idempotency-Key": "in-flight-split-b"},
+        json={
+            "cost_center": "CC-100",
+            "sku": "LAP-14",
+            "quantity": 211,
+            "urgency": "normal",
+        },
+    ).json()
+
+    with Session(engine) as session:
+        decision = session.execute(
+            text("""SELECT inputs_json,required_tier FROM policy_decisions
+              WHERE request_id=:request AND phase='final'
+              ORDER BY evaluated_at DESC LIMIT 1"""),
+            {"request": second["request_id"]},
+        ).mappings().one()
+
+    inputs = json.loads(decision["inputs_json"])
+    assert first["state"] == "AWAITING_APPROVAL"
+    assert second["state"] == "AWAITING_APPROVAL"
+    assert inputs["aggregate_base_minor"] == 505_200
+    assert decision["required_tier"] == 2

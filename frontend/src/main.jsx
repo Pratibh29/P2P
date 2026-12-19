@@ -37,6 +37,7 @@ function App() {
   const [auditValid, setAuditValid] = useState(null);
   const [message, setMessage] = useState("");
   const [error, setError] = useState("");
+  const [requestText, setRequestText] = useState("");
   const [form, setForm] = useState({
     cost_center: "CC-100",
     sku: "LAP-14",
@@ -96,6 +97,29 @@ function App() {
       setSelectedId(result.request_id);
       setMessage(`Request created: ${result.request_id}`);
       await refresh();
+    } catch (err) {
+      setError(err.message);
+    }
+  };
+
+  const extractRequest = async (event) => {
+    event.preventDefault();
+    setError("");
+    setMessage("");
+    try {
+      const result = await api("/requests/extract", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ text: requestText }),
+      });
+      if (result.status === "needs_clarification") {
+        setMessage("The text was ambiguous. Fill in the request fields manually.");
+        return;
+      }
+      setForm((current) => ({ ...current, ...result.request }));
+      setMessage(
+        `Review the extracted fields, then submit the request. Audit trace: ${result.extraction_id}`,
+      );
     } catch (err) {
       setError(err.message);
     }
@@ -197,6 +221,14 @@ function App() {
               <h2>Create purchase request</h2>
             </div>
           </div>
+          <form onSubmit={extractRequest}>
+            <label className="wide">Describe the purchase
+              <textarea value={requestText} minLength="10" maxLength="4000"
+                onChange={(e) => setRequestText(e.target.value)}
+                placeholder="Describe the item, quantity, urgency, and cost center" />
+            </label>
+            <button className="secondary wide" type="submit">Extract fields for review</button>
+          </form>
           <form onSubmit={submitRequest}>
             <label>Requester identity
               <input value="u_alice (demo)" disabled />

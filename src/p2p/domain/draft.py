@@ -1,10 +1,11 @@
 import hashlib
 import json
 from collections.abc import Mapping, Sequence
+from typing import Any
 
 
-def draft_hash_payload(draft: Mapping[str, object],
-                       lines: Sequence[Mapping[str, object]]) -> dict[str, object]:
+def draft_hash_payload(draft: Mapping[str, Any],
+                       lines: Sequence[Mapping[str, Any]]) -> dict[str, object]:
     return {
         "supplier_id": draft["supplier_id"],
         "currency": draft["currency"],
@@ -26,8 +27,8 @@ def draft_hash_payload(draft: Mapping[str, object],
     }
 
 
-def compute_draft_hash(draft: Mapping[str, object],
-                       lines: Sequence[Mapping[str, object]]) -> str:
+def compute_draft_hash(draft: Mapping[str, Any],
+                       lines: Sequence[Mapping[str, Any]]) -> str:
     canonical = json.dumps(
         draft_hash_payload(draft, lines),
         sort_keys=True,

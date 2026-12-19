@@ -49,7 +49,7 @@ class PolicyFacts(BaseModel):
 
 @dataclass(frozen=True)
 class PolicyDecision:
-    outcome: str
+    outcome: Literal["allow", "require_approval", "deny"]
     required_tier: int
     violations: tuple[PolicyViolation, ...]
     citations: tuple[PolicyCitation, ...]

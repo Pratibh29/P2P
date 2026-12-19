@@ -1,11 +1,12 @@
 import hashlib
 import json
+from typing import Any
 
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 
-def canonical_json(payload: dict) -> str:
+def canonical_json(payload: dict[str, Any]) -> str:
     def reject_float(value: object) -> None:
         if isinstance(value, float):
             raise TypeError("audit payloads cannot contain floating-point values")
@@ -29,7 +30,7 @@ def append_audit(
     to_state: str | None,
     actor_type: str,
     actor_id: str,
-    payload: dict,
+    payload: dict[str, Any],
     created_at: str,
 ) -> str:
     row = session.execute(

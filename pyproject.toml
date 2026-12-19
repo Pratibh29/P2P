@@ -15,8 +15,9 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-dev = ["ruff", "mypy", "pytest", "hypothesis", "httpx"]
+dev = ["ruff", "mypy", "pytest", "hypothesis", "httpx", "types-PyYAML"]
 llm = ["anthropic>=0.40"]
+postgres = ["psycopg[binary]>=3.2"]
 
 [tool.pytest.ini_options]
 pythonpath = ["src"]

@@ -1,4 +1,7 @@
+from typing import Any, cast
+
 from sqlalchemy import text
+from sqlalchemy.engine import CursorResult
 from sqlalchemy.orm import Session
 
 from p2p.audit.log import append_audit
@@ -40,7 +43,7 @@ def apply(
         session.commit()
         raise
 
-    updated = session.execute(
+    updated = cast(CursorResult[Any], session.execute(
         text("""UPDATE workflow_runs SET state=:state,reason_code=:reason,
           version=version+1,updated_at=:updated
           WHERE request_id=:r AND state=:old AND version=:version"""),
@@ -52,7 +55,7 @@ def apply(
             "old": old_state,
             "version": run["version"],
         },
-    )
+    ))
     if updated.rowcount != 1:
         raise RuntimeError(f"workflow compare-and-swap failed for {request_id}")
     append_audit(

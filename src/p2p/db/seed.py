@@ -1,3 +1,5 @@
+from typing import Any
+
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
@@ -9,7 +11,7 @@ def seed(session: Session, clock: Clock | None = None) -> None:
     now = active_clock.now()
     fiscal_period = now.strftime("%Y-%m")
     screened_at = now.isoformat()
-    rows = [
+    rows: list[tuple[str, str, dict[str, Any]]] = [
         ("principals", "INSERT INTO principals VALUES (:a,:b,:c,:d,:e,:f) ON CONFLICT DO NOTHING",
          {"a": "u_alice", "b": "requester", "c": 0, "d": "CC-100", "e": 1, "f": None}),
         ("principals", "INSERT INTO principals VALUES (:a,:b,:c,:d,:e,:f) ON CONFLICT DO NOTHING",

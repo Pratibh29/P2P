@@ -1,12 +1,14 @@
 import hashlib
 import json
-from collections.abc import Mapping
+from collections.abc import Callable
 from datetime import datetime, timedelta
 from decimal import Decimal
-from typing import Any
+from typing import Any, Literal, cast
 from uuid import uuid4
 
+from pydantic import BaseModel
 from sqlalchemy import text
+from sqlalchemy.engine import CursorResult, RowMapping
 from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import Session
 from ulid import ULID
@@ -14,14 +16,21 @@ from ulid import ULID
 from p2p.audit.log import append_audit
 from p2p.config import get_settings
 from p2p.domain.clock import Clock
-from p2p.domain.draft import compute_draft_hash
-from p2p.domain.money import convert_minor, half_up_line_total
-from p2p.domain.states import Event, State
-from p2p.erp.mock_erp import ERPTransientError, create_po
-from p2p.policy.engine import PolicyDecision, PolicyFacts, evaluate
+from p2p.domain.models import PurchaseRequestInput
+from p2p.domain.states import Event, State, transition_target
+from p2p.policy.engine import PolicyDecision, PolicyFacts
 from p2p.policy.schema import ProcurementPolicy, load_policy
+from p2p.tools.base import ToolContext
+from p2p.tools.catalog import ResolveSuppliersInput
+from p2p.tools.erp import CreatePOInput
+from p2p.tools.po_builder import BuildDraftInput
+from p2p.tools.policy import PolicyToolInput, as_policy_decision
+from p2p.tools.pricing import QuoteInput
+from p2p.tools.registry import build_registry
+from p2p.tools.supplier import VerifySupplierInput
 from p2p.workflow.locks import acquire_cost_center_lock
 from p2p.workflow.machine import apply as apply_event
+from p2p.workflow.steps import STEP_RESULT_KEY, STEP_STATE_KEY, StepResult, run_step
 
 TERMINAL = {State.COMPLETED, State.REJECTED, State.EXPIRED, State.CANCELLED, State.FAILED,
             State.BLOCKED_SUPPLIER}
@@ -29,6 +38,53 @@ TERMINAL = {State.COMPLETED, State.REJECTED, State.EXPIRED, State.CANCELLED, Sta
 
 def new_id(prefix: str) -> str:
     return f"{prefix}-{ULID()!s}"
+
+
+def invoke_tool(
+    session: Session,
+    request_id: str,
+    policy: ProcurementPolicy,
+    clock: Clock,
+    tool_name: str,
+    payload: BaseModel | dict[str, object],
+) -> Any:
+    registry = build_registry(policy)
+    return registry.invoke(
+        tool_name,
+        ToolContext(
+            request_id=request_id,
+            actor="workflow.runner",
+            now=clock.now(),
+            session=session,
+        ),
+        payload,
+    )
+
+
+def evaluate_policy_tool(
+    session: Session,
+    request_id: str,
+    phase: Literal["precheck", "final"],
+    facts: PolicyFacts,
+    policy: ProcurementPolicy,
+    clock: Clock,
+) -> PolicyDecision:
+    result = invoke_tool(
+        session,
+        request_id,
+        policy,
+        clock,
+        f"policy.{phase}",
+        PolicyToolInput(
+            facts=facts,
+            policy_version=policy.version,
+            policy_hash=policy.content_hash,
+        ),
+    )
+    if not result.ok or result.data is None:
+        code = result.error.code if result.error else "TOOL_RESULT_INVALID"
+        raise RuntimeError(f"policy evaluation tool failed: {code}")
+    return as_policy_decision(result.data)
 
 
 def persist_policy_decision(session: Session, request_id: str, phase: str,
@@ -238,7 +294,7 @@ def approved_draft_authorization(session: Session, request_id: str, draft_id: st
 def carry_forward_approval(
     session: Session,
     request_id: str,
-    draft: Mapping[str, Any],
+    draft: RowMapping,
     required_tier: int,
     clock: Clock,
 ) -> dict[str, int | str] | None:
@@ -250,7 +306,7 @@ def carry_forward_approval(
           JOIN purchase_requests pr ON pr.request_id=a.request_id
           WHERE a.request_id=:r AND a.status='approved' AND a.expires_at>:now
           AND old.draft_id<>:draft AND old.supplier_id=:supplier
-          AND old.base_total_minor>:amount AND a.approved_total_minor>=:amount
+          AND old.base_total_minor>=:amount AND a.approved_total_minor>=:amount
           AND a.decider_tier>=:tier AND p.active=1 AND p.role IN ('approver','ops')
           AND a.decided_by<>pr.requester_id
           ORDER BY a.requested_at DESC LIMIT 1"""),
@@ -344,7 +400,9 @@ def precommit_check(
         is_preferred_supplier=bool(preferred),
         draft_hash=draft["draft_hash"],
     )
-    decision = evaluate("final", facts, policy)
+    decision = evaluate_policy_tool(
+        session, request_id, "final", facts, policy, clock
+    )
     persist_policy_decision(
         session, request_id, "final", policy, facts, decision, clock, draft["draft_hash"]
     )
@@ -407,12 +465,43 @@ def precommit_check(
 
 def transition(session: Session, request_id: str, event: str, to_state: State,
                clock: Clock, reason: str | None = None) -> None:
-    actual_state = apply_event(session, request_id, Event(event), clock, reason)
+    parsed_event = Event(event)
+    step_state = session.info.get(STEP_STATE_KEY)
+    if step_state is not None:
+        run_state = session.execute(
+            text("SELECT state FROM workflow_runs WHERE request_id=:r"),
+            {"r": request_id},
+        ).scalar()
+        if run_state != step_state:
+            raise RuntimeError(
+                f"workflow state changed during {step_state} handler for {request_id}"
+            )
+        try:
+            expected = transition_target(step_state, parsed_event)
+        except ValueError:
+            apply_event(session, request_id, parsed_event, clock, reason)
+            raise
+        if expected != to_state:
+            raise RuntimeError(f"state table returned {expected}, expected {to_state}")
+        if STEP_RESULT_KEY in session.info:
+            raise RuntimeError(f"workflow handler emitted multiple events for {step_state}")
+        session.info[STEP_RESULT_KEY] = StepResult(
+            event=parsed_event,
+            target=expected,
+            reason_code=reason,
+        )
+        return
+    actual_state = apply_event(session, request_id, parsed_event, clock, reason)
     if actual_state != to_state:
         raise RuntimeError(f"state table returned {actual_state}, expected {to_state}")
 
 
-def submit(session: Session, submission_key: str, request, clock: Clock) -> tuple[str, bool]:
+def submit(
+    session: Session,
+    submission_key: str,
+    request: PurchaseRequestInput,
+    clock: Clock,
+) -> tuple[str, bool]:
     existing = session.execute(
         text("SELECT request_id FROM purchase_requests WHERE submission_key=:k"),
         {"k": submission_key},
@@ -466,7 +555,9 @@ def submit(session: Session, submission_key: str, request, clock: Clock) -> tupl
     return request_id, False
 
 
-def commit_draft(session: Session, request_id: str, clock: Clock) -> None:
+def commit_draft(
+    session: Session, request_id: str, clock: Clock, policy: ProcurementPolicy
+) -> None:
     request = session.execute(
         text("SELECT requester_id,cost_center_id FROM purchase_requests WHERE request_id=:r"),
         {"r": request_id},
@@ -502,18 +593,19 @@ def commit_draft(session: Session, request_id: str, clock: Clock) -> None:
     period = clock.now().strftime("%Y-%m")
     session.commit()
     try:
-        result = create_po(session, request_id, draft["draft_id"], request["cost_center_id"],
-                           period, authorization_kind, authorization_ref, clock.now())
-    except ValueError as exc:
-        if str(exc) == "BUDGET_INSUFFICIENT":
-            release_budget_commitment(session, request_id)
-            transition(session, request_id, Event.BUDGET_INSUFFICIENT.value,
-                       State.REJECTED, clock, "BUDGET_EXCEEDED")
-            return
-        transition(session, request_id, Event.ERP_REJECTED.value,
-                   State.REJECTED, clock, str(exc))
-        return
-    except (ERPTransientError, OperationalError) as exc:
+        result = invoke_tool(
+            session, request_id, policy, clock,
+            "erp.create_po",
+            CreatePOInput(
+                request_id=request_id,
+                draft_id=draft["draft_id"],
+                cost_center_id=request["cost_center_id"],
+                fiscal_period=period,
+                authorization_kind=authorization_kind,
+                authorization_ref=authorization_ref,
+            ),
+        )
+    except OperationalError as exc:
         attempt = int(session.execute(
             text("SELECT attempt FROM workflow_runs WHERE request_id=:r"),
             {"r": request_id},
@@ -533,6 +625,38 @@ def commit_draft(session: Session, request_id: str, clock: Clock) -> None:
             transition(session, request_id, Event.ERP_TRANSIENT.value,
                        State.COMMITTING, clock, str(exc))
         return
+    if not result.ok or result.data is None:
+        error = result.error
+        if error is None:
+            raise RuntimeError("ERP tool returned neither data nor an error")
+        if error.code == "BUDGET_INSUFFICIENT":
+            release_budget_commitment(session, request_id)
+            transition(session, request_id, Event.BUDGET_INSUFFICIENT.value,
+                       State.REJECTED, clock, "BUDGET_EXCEEDED")
+            return
+        if error.retryable:
+            attempt = int(session.execute(
+                text("SELECT attempt FROM workflow_runs WHERE request_id=:r"),
+                {"r": request_id},
+            ).scalar() or 0) + 1
+            session.execute(
+                text("""UPDATE workflow_runs SET attempt=:attempt,wake_at=:wake
+                  WHERE request_id=:r"""),
+                {"attempt": attempt,
+                 "wake": (clock.now() + timedelta(seconds=min(2 ** attempt, 60))).isoformat(),
+                 "r": request_id},
+            )
+            if attempt >= 3:
+                release_budget_commitment(session, request_id)
+                transition(session, request_id, Event.ERP_UNAVAILABLE.value,
+                           State.FAILED, clock, "ERP_UNAVAILABLE")
+            else:
+                transition(session, request_id, Event.ERP_TRANSIENT.value,
+                           State.COMMITTING, clock, error.code)
+            return
+        transition(session, request_id, Event.ERP_REJECTED.value,
+                   State.REJECTED, clock, error.code)
+        return
     session.execute(
         text("""UPDATE budget_commitments SET status='consumed'
           WHERE request_id=:r AND status='reserved'"""),
@@ -542,13 +666,14 @@ def commit_draft(session: Session, request_id: str, clock: Clock) -> None:
         text("UPDATE po_drafts SET status='committed' WHERE draft_id=:d"),
         {"d": draft["draft_id"]},
     )
-    transition(session, request_id, "ERP_REPLAYED" if result["replayed"] else "ERP_OK",
+    transition(session, request_id,
+               Event.ERP_REPLAYED.value if result.data.replayed else Event.ERP_OK.value,
                State.COMPLETED, clock)
 
 
 def decide_approval(session: Session, approval_id: str, approver_id: str,
                     decision: str, reason: str | None, draft_hash: str,
-                    clock: Clock) -> dict:
+                    clock: Clock) -> dict[str, str]:
     approval = session.execute(
         text("""SELECT * FROM approvals WHERE approval_id=:id"""),
         {"id": approval_id},
@@ -572,6 +697,8 @@ def decide_approval(session: Session, approval_id: str, approver_id: str,
           WHERE request_id=:r"""),
         {"r": approval["request_id"]},
     ).mappings().first()
+    if request is None:
+        raise LookupError("request not found")
     if principal is None or not principal["active"]:
         raise PermissionError("TIER_INSUFFICIENT")
     if principal["approver_tier"] < approval["required_tier"]:
@@ -597,12 +724,23 @@ def decide_approval(session: Session, approval_id: str, approver_id: str,
         raise ValueError("REASON_REQUIRED")
 
     status = "approved" if decision == "approve" else "rejected"
-    session.execute(
+    updated = cast(CursorResult[Any], session.execute(
         text("""UPDATE approvals SET status=:status,decided_by=:by,decider_tier=:tier,
-          decision_reason=:reason,decided_at=:now WHERE approval_id=:id"""),
+          decision_reason=:reason,decided_at=:now
+          WHERE approval_id=:id AND status='pending'"""),
         {"status": status, "by": approver_id, "tier": principal["approver_tier"],
          "reason": reason, "now": clock.now().isoformat(), "id": approval_id},
-    )
+    ))
+    if updated.rowcount != 1:
+        session.rollback()
+        current_status = session.execute(
+            text("SELECT status FROM approvals WHERE approval_id=:id"),
+            {"id": approval_id},
+        ).scalar()
+        if current_status == status:
+            return {"status": status, "approval_id": approval_id}
+        raise ValueError("CONFLICTING_DECISION")
+
     event = "APPROVED" if decision == "approve" else "REJECTED_BY_HUMAN"
     next_state = State.PRECOMMIT_CHECK if decision == "approve" else State.REJECTED
     if decision == "reject":
@@ -623,14 +761,14 @@ def run_until_waiting(session: Session, request_id: str, clock: Clock) -> str:
     worker_id = f"worker-{uuid4()}"
     now = clock.now().isoformat()
     lease_until = (clock.now() + timedelta(seconds=30)).isoformat()
-    claimed = session.execute(
+    claimed = cast(CursorResult[Any], session.execute(
         text("""UPDATE workflow_runs SET lease_owner=:owner,lease_until=:until
           WHERE request_id=:r AND state NOT IN
             ('AWAITING_APPROVAL','BLOCKED_SUPPLIER','COMPLETED','REJECTED',
              'EXPIRED','CANCELLED','FAILED')
           AND (lease_until IS NULL OR lease_until<=:now OR lease_owner=:owner)"""),
         {"owner": worker_id, "until": lease_until, "r": request_id, "now": now},
-    )
+    ))
     session.commit()
     if claimed.rowcount != 1:
         state = session.execute(
@@ -653,7 +791,16 @@ def run_until_waiting(session: Session, request_id: str, clock: Clock) -> str:
             if (state == State.COMMITTING and run["wake_at"]
                     and datetime.fromisoformat(run["wake_at"]) > clock.now()):
                 return state
-            process_state(session, request_id, state, policy, clock)
+            step_result = run_step(
+                session, request_id, state, policy, clock, process_state
+            )
+            actual_state = apply_event(
+                session, request_id, step_result.event, clock, step_result.reason_code
+            )
+            if actual_state != step_result.target:
+                raise RuntimeError(
+                    f"step returned target {step_result.target}, state machine applied {actual_state}"
+                )
             session.execute(
                 text("""UPDATE workflow_runs SET lease_until=:until
                   WHERE request_id=:r AND lease_owner=:owner"""),
@@ -717,7 +864,9 @@ def sweep_workflows(session: Session, clock: Clock) -> dict[str, int]:
     }
 
 
-def reverify_supplier_requests(session: Session, supplier_id: str, clock: Clock) -> list[dict]:
+def reverify_supplier_requests(
+    session: Session, supplier_id: str, clock: Clock
+) -> list[dict[str, str]]:
     request_ids = session.execute(
         text("""SELECT DISTINCT wr.request_id FROM workflow_runs wr
           JOIN purchase_requests pr ON pr.request_id=wr.request_id
@@ -725,7 +874,7 @@ def reverify_supplier_requests(session: Session, supplier_id: str, clock: Clock)
           WHERE wr.state='BLOCKED_SUPPLIER'"""),
         {"supplier": supplier_id},
     ).scalars().all()
-    results: list[dict] = []
+    results: list[dict[str, str]] = []
     for request_id in request_ids:
         session.execute(
             text("UPDATE workflow_runs SET wake_at=NULL WHERE request_id=:r"),
@@ -739,406 +888,448 @@ def reverify_supplier_requests(session: Session, supplier_id: str, clock: Clock)
     return results
 
 
+RequestData = RowMapping
+type StateHandler = Callable[
+    [Session, str, RequestData, ProcurementPolicy, Clock], None
+]
+
+
+def _process_received(
+    session: Session,
+    request_id: str,
+    request: RequestData,
+    policy: ProcurementPolicy,
+    clock: Clock,
+) -> None:
+    del policy
+    catalog = session.execute(
+        text("SELECT 1 FROM catalog_items WHERE sku=:sku AND active=1"),
+        {"sku": request["sku"]},
+    ).first()
+    center = session.execute(
+        text("SELECT 1 FROM cost_centers WHERE cost_center_id=:cc AND active=1"),
+        {"cc": request["cost_center_id"]},
+    ).first()
+    requester = session.execute(
+        text("SELECT 1 FROM principals WHERE user_id=:u AND active=1"),
+        {"u": request["requester_id"]},
+    ).first()
+    valid = bool(catalog and center and requester)
+    reason = "INTAKE_INVALID" if catalog else "SKU_UNKNOWN"
+    transition(
+        session,
+        request_id,
+        "INTAKE_VALID" if valid else "INTAKE_INVALID",
+        State.POLICY_PRECHECK if valid else State.REJECTED,
+        clock,
+        None if valid else reason,
+    )
+
+
+def _process_policy_precheck(
+    session: Session,
+    request_id: str,
+    request: RequestData,
+    policy: ProcurementPolicy,
+    clock: Clock,
+) -> None:
+    catalog_result = invoke_tool(
+        session, request_id, policy, clock,
+        "catalog.resolve_suppliers", ResolveSuppliersInput(sku=request["sku"]),
+    )
+    if not catalog_result.ok or catalog_result.data is None:
+        code = (
+            catalog_result.error.code
+            if catalog_result.error else "TOOL_RESULT_INVALID"
+        )
+        raise RuntimeError(f"catalog resolution failed: {code}")
+
+    principal_active = bool(session.execute(
+        text("SELECT active FROM principals WHERE user_id=:u"),
+        {"u": request["requester_id"]},
+    ).scalar())
+    cost_center_active = bool(session.execute(
+        text("SELECT active FROM cost_centers WHERE cost_center_id=:cc"),
+        {"cc": request["cost_center_id"]},
+    ).scalar())
+    fingerprint = session.execute(
+        text("SELECT dedupe_fingerprint FROM purchase_requests WHERE request_id=:r"),
+        {"r": request_id},
+    ).scalar()
+    duplicate_since = (
+        clock.now() - timedelta(hours=policy.duplicate_window_hours)
+    ).isoformat()
+    duplicate_request_id = session.execute(
+        text("""SELECT request_id FROM purchase_requests
+          WHERE dedupe_fingerprint=:fp AND request_id<>:r AND created_at>=:since
+          ORDER BY created_at DESC LIMIT 1"""),
+        {"fp": fingerprint, "r": request_id, "since": duplicate_since},
+    ).scalar()
+    facts = PolicyFacts(
+        phase="precheck",
+        category=catalog_result.data.category,
+        requester_active=principal_active,
+        cost_center_active=cost_center_active,
+        candidate_supplier_ids=tuple(catalog_result.data.candidate_supplier_ids),
+        duplicate_request_id=duplicate_request_id,
+        acknowledges_duplicate_of=request["acknowledges_duplicate_of"],
+    )
+    decision = evaluate_policy_tool(
+        session, request_id, "precheck", facts, policy, clock
+    )
+    persist_policy_decision(
+        session, request_id, "precheck", policy, facts, decision, clock
+    )
+    if decision.outcome == "allow":
+        transition(session, request_id, "PRECHECK_PASS", State.SUPPLIER_VERIFICATION, clock)
+        return
+
+    reason = decision.violations[0].rule_id
+    if reason == "DUP-001":
+        reason = "DUPLICATE"
+    elif reason == "CAT-001":
+        reason = "SKU_UNKNOWN"
+    transition(session, request_id, "PRECHECK_DENY", State.REJECTED, clock, reason)
+
+
+def _process_supplier_verification(
+    session: Session,
+    request_id: str,
+    request: RequestData,
+    policy: ProcurementPolicy,
+    clock: Clock,
+) -> None:
+    suppliers = session.execute(
+        text("""SELECT s.supplier_id,s.hold_flag,s.hold_reason,s.sanctions_flag,
+          s.jurisdiction,s.preferred_rank FROM suppliers s
+          JOIN contract_prices c ON c.supplier_id=s.supplier_id
+          WHERE s.status='active' AND c.sku=:sku
+          ORDER BY s.preferred_rank,s.supplier_id"""),
+        {"sku": request["sku"]},
+    ).mappings().all()
+    if not policy.allow_non_preferred_fallback:
+        suppliers = [
+            supplier for supplier in suppliers if supplier["preferred_rank"] == 1
+        ]
+
+    selected: str | None = None
+    remediation_needed = False
+    selected_evidence: list[dict[str, object]] = []
+    for supplier in suppliers:
+        verification = invoke_tool(
+            session, request_id, policy, clock, "supplier.verify",
+            VerifySupplierInput(
+                supplier_id=supplier["supplier_id"],
+                verification_revision=int(request["workflow_version"]),
+            ),
+        )
+        if not verification.ok or verification.data is None:
+            code = (
+                verification.error.code
+                if verification.error else "TOOL_RESULT_INVALID"
+            )
+            raise RuntimeError(f"supplier verification failed: {code}")
+        if verification.data.verdict == "FAIL_REMEDIABLE":
+            remediation_needed = True
+            continue
+        if verification.data.verdict == "PASS":
+            selected = str(supplier["supplier_id"])
+            selected_evidence = [
+                item.model_dump(mode="json") for item in verification.data.checks
+            ]
+            break
+
+    if selected:
+        preferred = next(
+            supplier["preferred_rank"] == 1
+            for supplier in suppliers
+            if supplier["supplier_id"] == selected
+        )
+        session.execute(
+            text("""INSERT INTO supplier_selections
+              (request_id,supplier_id,preferred,evidence_json,selected_at)
+              VALUES (:r,:s,:preferred,:evidence,:now)
+              ON CONFLICT(request_id) DO UPDATE SET supplier_id=excluded.supplier_id,
+              preferred=excluded.preferred,evidence_json=excluded.evidence_json,
+              selected_at=excluded.selected_at"""),
+            {"r": request_id, "s": selected, "preferred": int(preferred),
+             "evidence": json.dumps(selected_evidence, sort_keys=True),
+             "now": clock.now().isoformat()},
+        )
+        transition(session, request_id, "SUPPLIER_OK", State.PRICING, clock)
+    elif remediation_needed:
+        wake_at = (
+            clock.now() + timedelta(days=policy.supplier_remediation_days)
+        ).isoformat()
+        session.execute(
+            text("UPDATE workflow_runs SET wake_at=:wake WHERE request_id=:r"),
+            {"wake": wake_at, "r": request_id},
+        )
+        transition(
+            session, request_id, "SUPPLIER_REMEDIABLE",
+            State.BLOCKED_SUPPLIER, clock, "SUPPLIER_DOCS_PENDING",
+        )
+    else:
+        transition(
+            session, request_id, "SUPPLIER_HARD_FAIL",
+            State.REJECTED, clock, "SUPPLIER_BLOCKED",
+        )
+
+
+def _process_pricing(
+    session: Session,
+    request_id: str,
+    request: RequestData,
+    policy: ProcurementPolicy,
+    clock: Clock,
+) -> None:
+    chosen = session.execute(
+        text("SELECT supplier_id FROM supplier_selections WHERE request_id=:r"),
+        {"r": request_id},
+    ).scalar()
+    quote_revision = int(session.execute(
+        text("SELECT COUNT(*) FROM price_quotes WHERE request_id=:r"),
+        {"r": request_id},
+    ).scalar_one()) + 1
+    quote = invoke_tool(
+        session, request_id, policy, clock, "pricing.quote",
+        QuoteInput(
+            request_id=request_id,
+            supplier_id=str(chosen),
+            sku=request["sku"],
+            quantity=int(request["quantity"]),
+            quote_revision=quote_revision,
+        ),
+    )
+    if not quote.ok or quote.data is None:
+        code = quote.error.code if quote.error else "TOOL_RESULT_INVALID"
+        reason = (
+            "CURRENCY_UNSUPPORTED"
+            if code == "CURRENCY_UNSUPPORTED" else "NO_CONTRACT_PRICE"
+        )
+        transition(session, request_id, Event.NO_PRICE.value, State.REJECTED, clock, reason)
+        return
+    transition(session, request_id, "QUOTED", State.PO_DRAFTING, clock)
+
+
+def _process_po_drafting(
+    session: Session,
+    request_id: str,
+    request: RequestData,
+    policy: ProcurementPolicy,
+    clock: Clock,
+) -> None:
+    quote_id = session.execute(
+        text("""SELECT quote_id FROM price_quotes WHERE request_id=:r
+          AND status='fresh' ORDER BY issued_at DESC LIMIT 1"""),
+        {"r": request_id},
+    ).scalar()
+    if quote_id is None:
+        raise RuntimeError(f"fresh quote missing for request {request_id}")
+    draft = invoke_tool(
+        session, request_id, policy, clock, "po.build_draft",
+        BuildDraftInput(
+            request_id=request_id,
+            sku=request["sku"],
+            quantity=int(request["quantity"]),
+            quote_id=str(quote_id),
+        ),
+    )
+    if not draft.ok or draft.data is None:
+        code = draft.error.code if draft.error else "TOOL_RESULT_INVALID"
+        raise RuntimeError(f"PO draft tool failed: {code}")
+    transition(session, request_id, "DRAFT_READY", State.POLICY_FINAL, clock)
+
+
+def _reserve_budget(
+    session: Session,
+    request_id: str,
+    cost_center_id: str,
+    period: str,
+    amount_minor: int,
+    clock: Clock,
+) -> None:
+    session.execute(
+        text("""INSERT INTO budget_commitments
+          (request_id,cost_center_id,fiscal_period,amount_minor,status,created_at)
+          VALUES (:r,:cc,:period,:amount,'reserved',:now)
+          ON CONFLICT(request_id) DO UPDATE SET amount_minor=excluded.amount_minor,
+          status='reserved'"""),
+        {"r": request_id, "cc": cost_center_id, "period": period,
+         "amount": amount_minor, "now": clock.now().isoformat()},
+    )
+
+
+def _process_policy_final(
+    session: Session,
+    request_id: str,
+    request: RequestData,
+    policy: ProcurementPolicy,
+    clock: Clock,
+) -> None:
+    cost_center_id = str(request["cost_center_id"])
+    acquire_cost_center_lock(session, cost_center_id)
+    draft_id = session.execute(
+        text("""SELECT draft_id FROM po_drafts WHERE request_id=:r
+          ORDER BY revision DESC LIMIT 1"""),
+        {"r": request_id},
+    ).scalar()
+    draft = session.execute(
+        text("""SELECT draft_id,base_total_minor,draft_hash,supplier_id,citations_json
+          FROM po_drafts WHERE draft_id=:d"""),
+        {"d": draft_id},
+    ).mappings().first()
+    if draft is None:
+        raise RuntimeError(f"draft missing for request {request_id}")
+    catalog = session.execute(
+        text("SELECT category FROM catalog_items WHERE sku=:sku"),
+        {"sku": request["sku"]},
+    ).scalar()
+    if catalog is None:
+        raise RuntimeError(f"catalog category missing for request {request_id}")
+
+    period = clock.now().strftime("%Y-%m")
+    since = (clock.now() - timedelta(hours=policy.split_window_hours)).isoformat()
+    aggregate, budget_available = spend_context(
+        session, request_id, cost_center_id, str(catalog), since, period,
+        int(draft["base_total_minor"]),
+    )
+    selection = session.execute(
+        text("SELECT preferred FROM supplier_selections WHERE request_id=:r"),
+        {"r": request_id},
+    ).scalar()
+    facts = PolicyFacts(
+        phase="final",
+        base_total_minor=int(draft["base_total_minor"]),
+        aggregate_base_minor=aggregate,
+        budget_available=budget_available,
+        supplier_id=draft["supplier_id"],
+        is_preferred_supplier=bool(selection),
+        draft_hash=draft["draft_hash"],
+    )
+    decision = evaluate_policy_tool(session, request_id, "final", facts, policy, clock)
+    persist_policy_decision(
+        session, request_id, "final", policy, facts, decision,
+        clock, draft["draft_hash"],
+    )
+    citations = json.loads(draft["citations_json"])
+    citations.extend(item.model_dump(mode="json") for item in decision.citations)
+    session.execute(
+        text("UPDATE po_drafts SET citations_json=:citations WHERE draft_id=:draft"),
+        {"citations": json.dumps(citations, sort_keys=True), "draft": draft_id},
+    )
+
+    if decision.outcome == "deny":
+        reason = (
+            decision.violations[0].rule_id
+            if decision.violations else "POLICY_DENY"
+        )
+        if reason == "THR-001":
+            reason = "OVER_HARD_CAP"
+        elif reason == "BUD-001":
+            reason = "BUDGET_EXCEEDED"
+        release_budget_commitment(session, request_id)
+        transition(session, request_id, "POLICY_DENIED", State.REJECTED, clock, reason)
+        return
+
+    amount_minor = int(draft["base_total_minor"])
+    if decision.required_tier > 0:
+        carried = carry_forward_approval(
+            session, request_id, draft, decision.required_tier, clock
+        )
+        _reserve_budget(
+            session, request_id, cost_center_id, period, amount_minor, clock
+        )
+        if carried:
+            session.execute(
+                text("UPDATE po_drafts SET status='approved' WHERE draft_id=:d"),
+                {"d": draft_id},
+            )
+            transition(
+                session, request_id, Event.APPROVAL_CARRIED_FORWARD.value,
+                State.PRECOMMIT_CHECK, clock,
+            )
+            append_audit(
+                session, request_id, "APPROVAL_CARRIED_FORWARD", "POLICY_FINAL",
+                "PRECOMMIT_CHECK", "system", "workflow.policy",
+                {"approval_id": carried["approval_id"],
+                 "previous_approval_id": carried["previous_approval_id"],
+                 "previous_total_minor": carried["previous_total_minor"],
+                 "new_total_minor": amount_minor},
+                clock.now().isoformat(),
+            )
+            return
+
+        approval_id = new_id("APP")
+        expires = clock.now() + timedelta(days=policy.approval_expiry_days)
+        session.execute(
+            text("""INSERT INTO approvals
+              (approval_id,request_id,draft_id,draft_hash,approved_total_minor,required_tier,status,
+               requested_at,expires_at) VALUES (:id,:r,:draft,:hash,:total,:tier,'pending',:now,:expires)"""),
+            {"id": approval_id, "r": request_id, "draft": draft_id,
+             "hash": draft["draft_hash"], "total": amount_minor,
+             "tier": decision.required_tier, "now": clock.now().isoformat(),
+             "expires": expires.isoformat()},
+        )
+        session.execute(
+            text("UPDATE po_drafts SET status='pending_approval' WHERE draft_id=:d"),
+            {"d": draft_id},
+        )
+        transition(session, request_id, "APPROVAL_REQUIRED", State.AWAITING_APPROVAL, clock)
+        return
+
+    _reserve_budget(session, request_id, cost_center_id, period, amount_minor, clock)
+    transition(session, request_id, "AUTO_APPROVED", State.PRECOMMIT_CHECK, clock)
+
+
+def _process_precommit_check(
+    session: Session,
+    request_id: str,
+    request: RequestData,
+    policy: ProcurementPolicy,
+    clock: Clock,
+) -> None:
+    del request
+    precommit_check(session, request_id, clock, policy)
+
+
+def _process_committing(
+    session: Session,
+    request_id: str,
+    request: RequestData,
+    policy: ProcurementPolicy,
+    clock: Clock,
+) -> None:
+    del request
+    commit_draft(session, request_id, clock, policy)
+
+
+_STATE_HANDLERS: dict[State, StateHandler] = {
+    State.RECEIVED: _process_received,
+    State.POLICY_PRECHECK: _process_policy_precheck,
+    State.SUPPLIER_VERIFICATION: _process_supplier_verification,
+    State.PRICING: _process_pricing,
+    State.PO_DRAFTING: _process_po_drafting,
+    State.POLICY_FINAL: _process_policy_final,
+    State.PRECOMMIT_CHECK: _process_precommit_check,
+    State.COMMITTING: _process_committing,
+}
+
+
 def process_state(
     session: Session, request_id: str, state: State, policy: ProcurementPolicy, clock: Clock
 ) -> None:
     request = session.execute(
-        text("""SELECT requester_id,cost_center_id,sku,quantity,urgency,acknowledges_duplicate_of
-          FROM purchase_requests WHERE request_id=:r"""),
+        text("""SELECT pr.requester_id,pr.cost_center_id,pr.sku,pr.quantity,pr.urgency,
+          pr.acknowledges_duplicate_of,wr.version AS workflow_version
+          FROM purchase_requests pr JOIN workflow_runs wr USING(request_id)
+          WHERE pr.request_id=:r"""),
         {"r": request_id},
     ).mappings().first()
     if request is None:
-        return
-
-    if state == State.RECEIVED:
-        catalog = session.execute(
-            text("SELECT 1 FROM catalog_items WHERE sku=:sku AND active=1"),
-            {"sku": request["sku"]},
-        ).first()
-        center = session.execute(
-            text("SELECT 1 FROM cost_centers WHERE cost_center_id=:cc AND active=1"),
-            {"cc": request["cost_center_id"]},
-        ).first()
-        requester = session.execute(
-            text("SELECT 1 FROM principals WHERE user_id=:u AND active=1"),
-            {"u": request["requester_id"]},
-        ).first()
-        reason = "INTAKE_INVALID"
-        if not catalog:
-            reason = "SKU_UNKNOWN"
-        transition(session, request_id, "INTAKE_INVALID" if not (catalog and center and requester) else "INTAKE_VALID",
-                   State.POLICY_PRECHECK if catalog and center and requester else State.REJECTED,
-                   clock, None if catalog and center and requester else reason)
-    elif state == State.POLICY_PRECHECK:
-        catalog = session.execute(
-            text("SELECT category FROM catalog_items WHERE sku=:sku AND active=1"),
-            {"sku": request["sku"]},
-        ).mappings().first()
-        candidates = [row["supplier_id"] for row in session.execute(
-            text("""SELECT DISTINCT s.supplier_id FROM suppliers s
-              JOIN contract_prices c ON c.supplier_id=s.supplier_id
-              WHERE s.status='active' AND c.sku=:sku
-              ORDER BY s.preferred_rank,s.supplier_id"""),
-            {"sku": request["sku"]},
-        ).mappings()]
-        principal_active = bool(session.execute(
-            text("SELECT active FROM principals WHERE user_id=:u"),
-            {"u": request["requester_id"]},
-        ).scalar())
-        cost_center_active = bool(session.execute(
-            text("SELECT active FROM cost_centers WHERE cost_center_id=:cc"),
-            {"cc": request["cost_center_id"]},
-        ).scalar())
-        fingerprint = session.execute(
-            text("SELECT dedupe_fingerprint FROM purchase_requests WHERE request_id=:r"),
-            {"r": request_id},
-        ).scalar()
-        duplicate_since = (
-            clock.now() - timedelta(hours=policy.duplicate_window_hours)
-        ).isoformat()
-        duplicate_request_id = session.execute(
-            text("""SELECT request_id FROM purchase_requests
-              WHERE dedupe_fingerprint=:fp AND request_id<>:r AND created_at>=:since
-              ORDER BY created_at DESC LIMIT 1"""),
-            {"fp": fingerprint, "r": request_id, "since": duplicate_since},
-        ).scalar()
-        facts = PolicyFacts(
-            phase="precheck",
-            category=catalog["category"] if catalog else None,
-            requester_active=principal_active,
-            cost_center_active=cost_center_active,
-            candidate_supplier_ids=tuple(candidates),
-            duplicate_request_id=duplicate_request_id,
-            acknowledges_duplicate_of=request["acknowledges_duplicate_of"],
-        )
-        decision = evaluate("precheck", facts, policy)
-        persist_policy_decision(session, request_id, "precheck", policy, facts, decision, clock)
-        if decision.outcome == "allow":
-            transition(session, request_id, "PRECHECK_PASS", State.SUPPLIER_VERIFICATION, clock)
-        else:
-            reason = decision.violations[0].rule_id
-            if reason == "DUP-001":
-                reason = "DUPLICATE"
-            elif reason == "CAT-001":
-                reason = "SKU_UNKNOWN"
-            transition(session, request_id, "PRECHECK_DENY", State.REJECTED, clock,
-                       reason)
-    elif state == State.SUPPLIER_VERIFICATION:
-        suppliers = session.execute(
-            text("""SELECT s.supplier_id,s.hold_flag,s.hold_reason,s.sanctions_flag,
-              s.jurisdiction,s.preferred_rank FROM suppliers s
-              JOIN contract_prices c ON c.supplier_id=s.supplier_id
-              WHERE s.status='active' AND c.sku=:sku
-              ORDER BY s.preferred_rank,s.supplier_id"""),
-            {"sku": request["sku"]},
-        ).mappings().all()
-        if not policy.allow_non_preferred_fallback:
-            preferred_candidates = [supplier for supplier in suppliers
-                                    if supplier["preferred_rank"] == 1]
-            suppliers = preferred_candidates
-        selected = None
-        remediation_needed = False
-        for supplier in suppliers:
-            if supplier["sanctions_flag"] or supplier["hold_flag"]:
-                continue
-            required_docs = policy.required_documents.jurisdictions.get(
-                supplier["jurisdiction"], policy.required_documents.default
-            )
-            valid_docs = {
-                row["doc_type"]
-                for row in session.execute(
-                    text("""SELECT doc_type FROM supplier_documents
-                      WHERE supplier_id=:s AND status='verified'
-                      AND (valid_from IS NULL OR valid_from<=:today)
-                      AND (valid_to IS NULL OR valid_to>=:today)"""),
-                    {"s": supplier["supplier_id"], "today": clock.now().date().isoformat()},
-                ).mappings()
-            }
-            screen = session.execute(
-                text("""SELECT result,screened_at FROM sanctions_screenings
-                  WHERE supplier_id=:s ORDER BY screened_at DESC LIMIT 1"""),
-                {"s": supplier["supplier_id"]},
-            ).mappings().first()
-            missing_docs = set(required_docs) - valid_docs
-            stale_screen = screen is None
-            if screen is not None:
-                screened_at = datetime.fromisoformat(screen["screened_at"])
-                stale_screen = (
-                    clock.now() - screened_at
-                ).total_seconds() > policy.sanctions_screen_max_age_days * 86400
-            if missing_docs or stale_screen or (screen and screen["result"] == "review"):
-                remediation_needed = True
-                continue
-            if screen and screen["result"] == "clear":
-                selected = supplier["supplier_id"]
-                break
-        if selected:
-            session.execute(
-                text("""INSERT INTO supplier_selections
-                  (request_id,supplier_id,preferred,evidence_json,selected_at)
-                  VALUES (:r,:s,:preferred,:evidence,:now)
-                  ON CONFLICT(request_id) DO UPDATE SET supplier_id=excluded.supplier_id,
-                  preferred=excluded.preferred,evidence_json=excluded.evidence_json,
-                  selected_at=excluded.selected_at"""),
-                {"r": request_id, "s": selected,
-                 "preferred": int(next(s["preferred_rank"] == 1 for s in suppliers
-                                       if s["supplier_id"] == selected)),
-                 "evidence": json.dumps({"checks": ["active", "documents", "sanctions_clear"]}),
-                 "now": clock.now().isoformat()},
-            )
-            transition(session, request_id, "SUPPLIER_OK", State.PRICING, clock)
-        elif remediation_needed:
-            wake_at = (clock.now() + timedelta(days=policy.supplier_remediation_days)).isoformat()
-            session.execute(
-                text("UPDATE workflow_runs SET wake_at=:wake WHERE request_id=:r"),
-                {"wake": wake_at, "r": request_id},
-            )
-            transition(session, request_id, "SUPPLIER_REMEDIABLE",
-                       State.BLOCKED_SUPPLIER, clock, "SUPPLIER_DOCS_PENDING")
-        else:
-            transition(session, request_id, "SUPPLIER_HARD_FAIL", State.REJECTED, clock,
-                       "SUPPLIER_BLOCKED")
-    elif state == State.PRICING:
-        chosen = session.execute(
-            text("SELECT supplier_id FROM supplier_selections WHERE request_id=:r"),
-            {"r": request_id},
-        ).scalar()
-        contract = session.execute(
-            text("""SELECT contract_price_id,contract_id,currency FROM contract_prices
-              WHERE supplier_id=:s AND sku=:sku AND valid_from<=:today AND valid_to>=:today"""),
-            {"s": chosen, "sku": request["sku"], "today": clock.now().date().isoformat()},
-        ).mappings().first()
-        if contract is None:
-            transition(session, request_id, "NO_PRICE", State.REJECTED, clock, "NO_CONTRACT_PRICE")
-            return
-        price_tier = session.execute(
-            text("""SELECT min_qty,unit_price_micro FROM price_tiers
-              WHERE contract_price_id=:cp AND min_qty<=:qty
-              AND (max_qty IS NULL OR max_qty>=:qty)
-              ORDER BY min_qty DESC LIMIT 1"""),
-            {"cp": contract["contract_price_id"], "qty": request["quantity"]},
-        ).mappings().first()
-        if price_tier is None:
-            transition(session, request_id, "NO_PRICE", State.REJECTED, clock, "NO_CONTRACT_PRICE")
-            return
-        tier = int(price_tier["unit_price_micro"])
-        fx_rate = "1"
-        if contract["currency"] != policy.base_currency:
-            fx_rate = session.execute(
-                text("""SELECT rate_text FROM fx_rates WHERE from_ccy=:from_ccy
-                  AND to_ccy=:to_ccy AND as_of<=:now
-                  ORDER BY as_of DESC LIMIT 1"""),
-                {"from_ccy": contract["currency"], "to_ccy": policy.base_currency,
-                 "now": clock.now().isoformat()},
-            ).scalar()
-        if fx_rate is None:
-            transition(session, request_id, "NO_PRICE", State.REJECTED, clock,
-                       "CURRENCY_UNSUPPORTED")
-            return
-        source_hash = hashlib.sha256(
-            f"{contract['contract_price_id']}|{contract['contract_id']}|{request['sku']}|"
-            f"{request['quantity']}|{tier}".encode()
-        ).hexdigest()
-        quote_id = new_id("QUOTE")
-        expires_at = clock.now() + timedelta(hours=policy.quote_ttl_hours)
-        session.execute(
-            text("""UPDATE price_quotes SET status='superseded'
-              WHERE request_id=:r AND status='fresh'"""),
-            {"r": request_id},
-        )
-        session.execute(
-            text("""INSERT INTO price_quotes
-              (quote_id,request_id,supplier_id,sku,quantity,currency,unit_price_micro,
-               tier_min_qty,contract_id,contract_price_id,fx_rate_to_base,price_source_hash,
-               issued_at,expires_at,status)
-              VALUES (:id,:r,:supplier,:sku,:qty,:currency,:price,:min_qty,:contract,
-               :cp,:fx,:source,:issued,:expires,'fresh')"""),
-            {"id": quote_id, "r": request_id, "supplier": chosen, "sku": request["sku"],
-             "qty": request["quantity"], "currency": contract["currency"], "price": tier,
-             "min_qty": price_tier["min_qty"], "contract": contract["contract_id"],
-             "cp": contract["contract_price_id"], "fx": fx_rate, "source": source_hash,
-             "issued": clock.now().isoformat(), "expires": expires_at.isoformat()},
-        )
-        transition(session, request_id, "QUOTED", State.PO_DRAFTING, clock)
-    elif state == State.PO_DRAFTING:
-        quote = session.execute(
-            text("""SELECT * FROM price_quotes WHERE request_id=:r AND status='fresh'
-              ORDER BY issued_at DESC LIMIT 1"""),
-            {"r": request_id},
-        ).mappings().first()
-        line_total = half_up_line_total(request["quantity"], quote["unit_price_micro"])
-        revision = int(session.execute(
-            text("SELECT COALESCE(MAX(revision),0)+1 FROM po_drafts WHERE request_id=:r"),
-            {"r": request_id},
-        ).scalar() or 1)
-        if revision > 1:
-            session.execute(
-                text("""UPDATE po_drafts SET status='superseded'
-                  WHERE request_id=:r AND revision=:revision"""),
-                {"r": request_id, "revision": revision - 1},
-            )
-        session.execute(text("UPDATE workflow_runs SET revision=:v WHERE request_id=:r"),
-                        {"v": revision, "r": request_id})
-        draft_id = new_id("DRAFT")
-        base_total = convert_minor(line_total, quote["fx_rate_to_base"])
-        draft_facts = {
-            "supplier_id": quote["supplier_id"],
-            "currency": quote["currency"],
-            "subtotal_minor": line_total,
-            "tax_minor": 0,
-            "total_minor": line_total,
-            "base_total_minor": base_total,
-        }
-        line_facts = [{
-            "line_no": 1,
-            "sku": request["sku"],
-            "quantity": request["quantity"],
-            "unit_price_micro": quote["unit_price_micro"],
-            "line_total_minor": line_total,
-            "quote_id": quote["quote_id"],
-        }]
-        draft_hash = compute_draft_hash(draft_facts, line_facts)
-        session.execute(
-            text("""INSERT INTO po_drafts
-              (draft_id,request_id,revision,supplier_id,currency,subtotal_minor,tax_minor,total_minor,
-               base_total_minor,draft_hash,citations_json,narrative,status)
-              VALUES (:draft,:r,:revision,:supplier,:currency,:subtotal,0,:total,:base,:hash,:citations,NULL,'draft')"""),
-            {"draft": draft_id, "r": request_id, "revision": revision,
-             "supplier": quote["supplier_id"], "currency": quote["currency"],
-             "subtotal": line_total, "total": line_total, "base": base_total, "hash": draft_hash,
-             "citations": json.dumps([{"rule_id": "PRICE-001", "clause": quote["contract_id"]}])},
-        )
-        catalog = session.execute(
-            text("SELECT description,uom FROM catalog_items WHERE sku=:sku"),
-            {"sku": request["sku"]},
-        ).mappings().first()
-        session.execute(
-            text("""INSERT INTO po_draft_lines
-              (draft_id,line_no,sku,description,quantity,uom,unit_price_micro,line_total_minor,quote_id)
-              VALUES (:draft,1,:sku,:description,:quantity,:uom,:price,:total,:quote)"""),
-            {"draft": draft_id, "sku": request["sku"],
-             "description": catalog["description"], "quantity": request["quantity"],
-             "uom": catalog["uom"], "price": quote["unit_price_micro"],
-             "total": line_total, "quote": quote["quote_id"]},
-        )
-        transition(session, request_id, "DRAFT_READY", State.POLICY_FINAL, clock)
-    elif state == State.POLICY_FINAL:
-        acquire_cost_center_lock(session, request["cost_center_id"])
-        draft_id = session.execute(
-            text("""SELECT draft_id FROM po_drafts WHERE request_id=:r
-              ORDER BY revision DESC LIMIT 1"""),
-            {"r": request_id},
-        ).scalar()
-        draft = session.execute(
-            text("""SELECT draft_id,base_total_minor,draft_hash,supplier_id,citations_json
-              FROM po_drafts WHERE draft_id=:d"""),
-            {"d": draft_id},
-        ).mappings().first()
-        if draft is None:
-            raise RuntimeError(f"draft missing for request {request_id}")
-        period = clock.now().strftime("%Y-%m")
-        catalog = session.execute(
-            text("SELECT category FROM catalog_items WHERE sku=:sku"),
-            {"sku": request["sku"]},
-        ).mappings().first()
-        since = (
-            clock.now() - timedelta(hours=policy.split_window_hours)
-        ).isoformat()
-        aggregate, budget_available = spend_context(
-            session, request_id, request["cost_center_id"], catalog["category"],
-            since, period, int(draft["base_total_minor"]),
-        )
-        selection = session.execute(
-            text("SELECT preferred FROM supplier_selections WHERE request_id=:r"),
-            {"r": request_id},
-        ).scalar()
-        facts = PolicyFacts(
-            phase="final",
-            base_total_minor=int(draft["base_total_minor"]),
-            aggregate_base_minor=aggregate,
-            budget_available=budget_available,
-            supplier_id=draft["supplier_id"],
-            is_preferred_supplier=bool(selection),
-            draft_hash=draft["draft_hash"],
-        )
-        decision = evaluate("final", facts, policy)
-        persist_policy_decision(session, request_id, "final", policy, facts, decision,
-                                clock, draft["draft_hash"])
-        citations = json.loads(draft["citations_json"])
-        citations.extend(item.model_dump(mode="json") for item in decision.citations)
-        session.execute(
-            text("UPDATE po_drafts SET citations_json=:citations WHERE draft_id=:draft"),
-            {"citations": json.dumps(citations, sort_keys=True), "draft": draft_id},
-        )
-        if decision.outcome == "deny":
-            reason = (decision.violations[0].rule_id if decision.violations
-                      else "POLICY_DENY")
-            if reason == "THR-001":
-                reason = "OVER_HARD_CAP"
-            elif reason == "BUD-001":
-                reason = "BUDGET_EXCEEDED"
-            release_budget_commitment(session, request_id)
-            transition(session, request_id, "POLICY_DENIED", State.REJECTED, clock,
-                       reason)
-        elif decision.required_tier > 0:
-            carried = carry_forward_approval(
-                session, request_id, draft, decision.required_tier, clock
-            )
-            session.execute(
-                text("""INSERT INTO budget_commitments
-                  (request_id,cost_center_id,fiscal_period,amount_minor,status,created_at)
-                  VALUES (:r,:cc,:period,:amount,'reserved',:now)
-                  ON CONFLICT(request_id) DO UPDATE SET amount_minor=excluded.amount_minor,
-                  status='reserved'"""),
-                {"r": request_id, "cc": request["cost_center_id"], "period": period,
-                 "amount": draft["base_total_minor"], "now": clock.now().isoformat()},
-            )
-            if carried:
-                session.execute(
-                    text("UPDATE po_drafts SET status='approved' WHERE draft_id=:d"),
-                    {"d": draft_id},
-                )
-                transition(session, request_id, Event.APPROVAL_CARRIED_FORWARD.value,
-                           State.PRECOMMIT_CHECK, clock)
-                append_audit(
-                    session, request_id, "APPROVAL_CARRIED_FORWARD", "POLICY_FINAL",
-                    "PRECOMMIT_CHECK", "system", "workflow.policy",
-                    {"approval_id": carried["approval_id"],
-                     "previous_approval_id": carried["previous_approval_id"],
-                     "previous_total_minor": carried["previous_total_minor"],
-                     "new_total_minor": int(draft["base_total_minor"])},
-                    clock.now().isoformat(),
-                )
-            else:
-                approval_id = new_id("APP")
-                expires = clock.now() + timedelta(days=policy.approval_expiry_days)
-                session.execute(
-                    text("""INSERT INTO approvals
-                      (approval_id,request_id,draft_id,draft_hash,approved_total_minor,required_tier,status,
-                       requested_at,expires_at) VALUES (:id,:r,:draft,:hash,:total,:tier,'pending',:now,:expires)"""),
-                    {"id": approval_id, "r": request_id, "draft": draft_id,
-                     "hash": draft["draft_hash"], "total": draft["base_total_minor"],
-                     "tier": decision.required_tier, "now": clock.now().isoformat(),
-                     "expires": expires.isoformat()},
-                )
-                session.execute(
-                    text("UPDATE po_drafts SET status='pending_approval' WHERE draft_id=:d"),
-                    {"d": draft_id},
-                )
-                transition(session, request_id, "APPROVAL_REQUIRED",
-                           State.AWAITING_APPROVAL, clock)
-        else:
-            session.execute(
-                text("""INSERT INTO budget_commitments
-                  (request_id,cost_center_id,fiscal_period,amount_minor,status,created_at)
-                  VALUES (:r,:cc,:period,:amount,'reserved',:now)
-                  ON CONFLICT(request_id) DO UPDATE SET amount_minor=excluded.amount_minor,
-                  status='reserved'"""),
-                {"r": request_id, "cc": request["cost_center_id"], "period": period,
-                 "amount": draft["base_total_minor"], "now": clock.now().isoformat()},
-            )
-            transition(session, request_id, "AUTO_APPROVED", State.PRECOMMIT_CHECK, clock)
-    elif state == State.PRECOMMIT_CHECK:
-        precommit_check(session, request_id, clock, policy)
-    elif state == State.COMMITTING:
-        commit_draft(session, request_id, clock)
+        raise LookupError(f"request not found: {request_id}")
+    try:
+        handler = _STATE_HANDLERS[state]
+    except KeyError as exc:
+        raise ValueError(f"state has no workflow handler: {state}") from exc
+    handler(session, request_id, request, policy, clock)

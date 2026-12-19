@@ -1,5 +1,6 @@
 import pytest
 from sqlalchemy import create_engine, text
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from p2p.audit.log import append_audit, canonical_json
@@ -36,6 +37,23 @@ def test_machine_applies_cas_transition_and_audits_illegal_event() -> None:
             text("SELECT COUNT(*) FROM audit_events WHERE event_type='ILLEGAL_TRANSITION'")
         ).scalar_one() == 1
         assert verify_audit(session, "r1")
+
+        session.execute(text("""INSERT INTO erp_ledger_entries
+          (entry_id,po_number,cost_center_id,fiscal_period,entry_type,amount_minor,created_at)
+          VALUES ('le1','po1','cc1','2026-01','RESERVE',100,'2026-01-01')"""))
+        session.commit()
+        for table in ("audit_events", "erp_ledger_entries"):
+            with pytest.raises(IntegrityError, match="append-only"):
+                session.execute(text(f"UPDATE {table} SET created_at='tampered'"))
+            session.rollback()
+        assert verify_audit(session, "r1")
+
+        session.execute(text("DROP TRIGGER audit_events_no_update"))
+        session.execute(text(
+            "UPDATE audit_events SET payload='tampered' WHERE request_id='r1' AND seq=1"
+        ))
+        session.commit()
+        assert not verify_audit(session, "r1")
     engine.dispose()
 
 
